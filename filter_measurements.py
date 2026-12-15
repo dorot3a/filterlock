@@ -19,7 +19,7 @@ logging.disable(logging.WARNING)  # Make the program less verbose
 # create a Pyrpl object and store the configuration in a file 
 # by default, the parameter 'gui' is set to True
 p = Pyrpl(config='lockbox1')
-
+print("Connected to Red Pitaya")
 
 from nkt_basik import (
 	Basik,
@@ -30,7 +30,7 @@ from nkt_basik import (
 	ModulationWaveform,
 )
 
-device = Basik("COM4", 1)
+device = Basik("COM6", 1)
 
 print(f"Name: {device.name}")
 print(f"Wavelength: {device.wavelength:.4f} nm")
@@ -43,19 +43,25 @@ device.emission = True
 # ---------------------------------------------------------------------------
 # Wavelength sweep over the laser's full tuning range
 # ---------------------------------------------------------------------------
+import struct
 import time
 from datetime import datetime
 
 import numpy as np
 import matplotlib.pyplot as plt
-from nkt_basik.dll.register_enums import RegLoc
+from nkt_basik.dll.NKTP_DLL import registerRead
+from nkt_basik.dll.register_enums import PARAMSET_OFFSET, RegLoc
 
 # sweep settings
+OFFSET_LIMITS_PM = None      # (min, max) offset in pm, e.g. (-500.0, 500.0); None = use the laser's reported limits
 OFFSET_STEP_PM = 10.0        # wavelength step size (pm)
 SETTLE_TOL_PM = 1.0          # step is settled when readout is within this of the setpoint (pm)
+STABLE_PM = 0.5              # ...or when the readout moves less than this (pm)
+STABLE_WINDOW_S = 2.0        # ...over this long (s), i.e. the laser has stopped moving
 SETTLE_TIMEOUT_S = 10.0      # give up waiting for a step to settle after this long (s)
-FIRST_STEP_TIMEOUT_S = 60.0  # longer wait for the jump to the start of the sweep (s)
+FIRST_STEP_TIMEOUT_S = 120.0 # longer wait for the jump to the start of the sweep (s)
 EXTRA_SETTLE_S = 0.2         # extra dwell after the readout settles (s)
+SCOPE_TIMEOUT_S = 5.0        # give up on a scope acquisition after this long (s)
 SAVE_TRACES = False          # also store every full scope trace in the output file
 
 # Red Pitaya scope settings, one acquisition per wavelength point
@@ -68,28 +74,82 @@ scope.trace_average = 1
 scope.duration = 0.01        # s; rounded by pyrpl to the nearest allowed value
 
 
+def print_offset_paramset(laser):
+    """Print the raw wavelength-offset parameter set, to check the reported limits.
+
+    nkt_basik scales the limits by its own 0.1 pm/count and ignores the
+    parameter set's own Numerator/Denominator/Offset, so compare both here.
+    """
+    addr = RegLoc.WAVELENGTH_OFFSET.value + PARAMSET_OFFSET
+    result, raw = registerRead(laser.port, laser.devID, addr, -1)
+    if result != 0 or len(raw) < 16:
+        print(f"  could not read raw parameter set at 0x{addr:02X} (result {result})")
+        return
+    unit, _, start, factory, ulimit, llimit, num, den, off = struct.unpack('<BBhhhhhhh', raw[:16])
+    print(f"  raw parameter set at 0x{addr:02X}: unit={unit} start={start} factory={factory} "
+          f"upper={ulimit} lower={llimit} numerator={num} denominator={den} offset={off}")
+
+
 def get_offset_limits_pm(laser):
-    """Read the allowed wavelength-offset range (pm) from the laser's parameter set."""
+    """Wavelength-offset sweep range (pm): OFFSET_LIMITS_PM if set, else the laser's parameter set."""
     paramset = laser.read_paramset(RegLoc.WAVELENGTH_OFFSET)
+    if paramset is not None:
+        print(f"Laser reports offset limits {paramset.min:.1f} .. {paramset.max:.1f} pm")
+    else:
+        print("Laser did not report offset limits")
+    print_offset_paramset(laser)
+
+    if OFFSET_LIMITS_PM is not None:
+        print(f"Using OFFSET_LIMITS_PM = {OFFSET_LIMITS_PM} pm")
+        return float(OFFSET_LIMITS_PM[0]), float(OFFSET_LIMITS_PM[1])
     if paramset is None:
-        raise RuntimeError(
-            "Laser did not report wavelength-offset limits; set them by hand "
-            "(offset_min_pm, offset_max_pm) before running the sweep."
-        )
+        raise RuntimeError("Set OFFSET_LIMITS_PM = (min_pm, max_pm) to run the sweep.")
     return paramset.min, paramset.max
 
 
 def wait_for_offset(laser, target_pm, tol_pm=SETTLE_TOL_PM, timeout_s=SETTLE_TIMEOUT_S):
-    """Block until the laser's offset readout reaches target_pm. Returns (readout_pm, settled)."""
+    """Block until the laser's offset readout settles.
+
+    Returns (readout_pm, status): 'settled' if the readout reached target_pm,
+    'stalled' if it stopped moving short of the target (e.g. at the edge of the
+    laser's thermal range), 'timeout' if it was still moving when time ran out.
+    """
     t0 = time.monotonic()
+    history = []  # (time, readout)
     while True:
+        now = time.monotonic()
         readout = laser.wavelength_offset_readout
+        history.append((now, readout))
+
         if abs(readout - target_pm) <= tol_pm:
-            time.sleep(EXTRA_SETTLE_S)
-            return laser.wavelength_offset_readout, True
+            status = 'settled'
+            break
+        window = [r for t, r in history if now - t <= STABLE_WINDOW_S]
+        if now - t0 >= STABLE_WINDOW_S and max(window) - min(window) < STABLE_PM:
+            status = 'stalled'
+            break
+        if now - t0 > timeout_s:
+            return readout, 'timeout'
+        time.sleep(0.1)
+
+    time.sleep(EXTRA_SETTLE_S)
+    return laser.wavelength_offset_readout, status
+
+
+def acquire_trace(scope, timeout_s=SCOPE_TIMEOUT_S):
+    """Take one scope trace (shape (2, N): in1, in2) without pyrpl's asyncio loop.
+
+    scope.single() runs pyrpl's own event loop, which fails with
+    'This event loop is already running' inside Spyder's console.
+    """
+    scope._start_trace_acquisition()
+    time.sleep(scope.duration)
+    t0 = time.monotonic()
+    while not scope.curve_ready():
         if time.monotonic() - t0 > timeout_s:
-            return readout, False
-        time.sleep(0.05)
+            raise TimeoutError("Scope acquisition timed out")
+        time.sleep(0.01)
+    return scope._get_trace()
 
 
 def sweep_wavelength(laser, scope, step_pm=OFFSET_STEP_PM):
@@ -105,22 +165,23 @@ def sweep_wavelength(laser, scope, step_pm=OFFSET_STEP_PM):
 
     n = len(offsets_pm)
     readout_pm = np.full(n, np.nan)
-    settled = np.zeros(n, dtype=bool)
+    status = np.full(n, '', dtype='<U8')
     in1_mean, in1_std = np.full(n, np.nan), np.full(n, np.nan)
     in2_mean, in2_std = np.full(n, np.nan), np.full(n, np.nan)
     traces = [] if SAVE_TRACES else None
 
+    scope.stop()  # cancel any acquisition the pyrpl GUI has running
     start_offset_pm = laser.wavelength_offset
     try:
         for i, target in enumerate(offsets_pm):
             laser.wavelength_offset = target
             timeout = FIRST_STEP_TIMEOUT_S if i == 0 else SETTLE_TIMEOUT_S
-            readout_pm[i], settled[i] = wait_for_offset(laser, target, timeout_s=timeout)
-            if not settled[i]:
-                print(f"  warning: offset {target:.1f} pm did not settle "
-                      f"(readout {readout_pm[i]:.1f} pm)")
+            readout_pm[i], status[i] = wait_for_offset(laser, target, timeout_s=timeout)
+            if status[i] != 'settled':
+                print(f"  warning: offset {target:.1f} pm {status[i]} "
+                      f"at readout {readout_pm[i]:.1f} pm")
 
-            data = scope.single()  # shape (2, N): in1, in2
+            data = acquire_trace(scope)  # shape (2, N): in1, in2
             in1_mean[i], in1_std[i] = data[0].mean(), data[0].std()
             in2_mean[i], in2_std[i] = data[1].mean(), data[1].std()
             if SAVE_TRACES:
@@ -139,7 +200,7 @@ def sweep_wavelength(laser, scope, step_pm=OFFSET_STEP_PM):
         offset_setpoint_pm=offsets_pm,
         offset_readout_pm=readout_pm,
         wavelength_nm=center_nm + readout_pm / 1e3,
-        settled=settled,
+        status=status,
         in1_mean=in1_mean, in1_std=in1_std,
         in2_mean=in2_mean, in2_std=in2_std,
         scope_duration_s=scope.duration,
