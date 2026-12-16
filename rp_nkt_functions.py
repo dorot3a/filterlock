@@ -30,7 +30,31 @@ from nkt_basik import (
 	ModulationWaveform,
 )
 
-device = Basik("COM6", 1)
+from nkt_basik.dll.NKTP_DLL import closePorts, deviceRemoveAll, getOpenPorts
+
+LASER_PORT = "COM6"
+LASER_DEV_ID = 1
+
+
+def connect_laser(port=LASER_PORT, dev_id=LASER_DEV_ID):
+    """Connect to the laser, first releasing the port if an earlier run left it open.
+
+    The NKT DLL keeps the port open for as long as the Python kernel runs, so
+    without this a rerun can't reopen it until the kernel is restarted.
+    """
+    previous = globals().get('device')
+    if isinstance(previous, Basik):
+        try:
+            previous.close()
+        except Exception:
+            pass
+    if port in [name.strip() for name in getOpenPorts().split(',')]:
+        deviceRemoveAll(port)
+        closePorts(port)
+    return Basik(port, dev_id)
+
+
+device = connect_laser()
 
 print(f"Name: {device.name}")
 print(f"Wavelength: {device.wavelength:.4f} nm")
