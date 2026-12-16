@@ -15,11 +15,6 @@ try:
 except NameError:
     in_ipython = False
 
-logging.disable(logging.WARNING)  # Make the program less verbose
-# create a Pyrpl object and store the configuration in a file 
-# by default, the parameter 'gui' is set to True
-p = Pyrpl(config='lockbox1')
-print("Connected to Red Pitaya")
 
 from nkt_basik import (
 	Basik,
@@ -52,17 +47,6 @@ def connect_laser(port=LASER_PORT, dev_id=LASER_DEV_ID):
         deviceRemoveAll(port)
         closePorts(port)
     return Basik(port, dev_id)
-
-
-device = connect_laser()
-
-print(f"Name: {device.name}")
-print(f"Wavelength: {device.wavelength:.4f} nm")
-print(f"Frequency: {device.frequency:.4f} GHz")
-
-device.mode = LaserMode.POWER
-device.emission = True
-
 
 # ---------------------------------------------------------------------------
 # Wavelength sweep over the laser's full tuning range
