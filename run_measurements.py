@@ -17,12 +17,17 @@ except NameError:
 from nkt_basik import LaserMode
 
 from rp_nkt_functions import (
+    LivePlot,
     connect_laser,
     connect_red_pitaya,
+    monitor_voltages,
     plot_sweep,
     save_sweep,
     setup_scope,
     sweep_output_voltage,
+    rp_voltage_sources,
+    running_tasks,
+    stop_all_tasks,
     sweep_wavelength,
     track_wavelength,
 )
@@ -96,7 +101,32 @@ plot_sweep(vsweep, 'voltage_V', 'Output voltage (V)')
 #            title='Exail bragg filter scan')
 
 # ---------------------------------------------------------------------------
-# Wavelength tracking: set a wavelength and record how the laser settles
+# Wavelength tracking: record the laser wavelength over time
 # ---------------------------------------------------------------------------
-# track = track_wavelength(laser, lambda_set=1550.00, t_meas=60, dt=0.5, live_plot=True)
+# set a new wavelength and record how the laser settles:
+# track = track_wavelength(laser, t_meas=60, dt=0.5, lambda_set=1550.00, live_plot=True)
+# or leave the laser where it is and just record its wavelength:
+# track = track_wavelength(laser, t_meas=60, dt=0.5)
 # save_sweep(track, 'wavelengthtrack')
+
+# run in the background, so the console stays free for laser/Red Pitaya commands
+# (t_meas=None keeps it going until you stop it):
+# task = track_wavelength(laser, t_meas=None, dt=0.5, background=True)
+# ...                                 # e.g. laser.wavelength_setpoint = 1550.01
+# task.stop()                         # or stop_all_tasks(); running_tasks() lists them
+# save_sweep(task.result(), 'wavelengthtrack')
+
+# ---------------------------------------------------------------------------
+# Background live plots: keep plotting while you send commands from the console
+# ---------------------------------------------------------------------------
+# Red Pitaya input and output voltages, scrolling over the last 60 s:
+# vmon = monitor_voltages(p, signals=('in1', 'in2', 'out1', 'out2'), interval_s=0.2, window_s=60)
+# p.rp.asg1.offset = 0.3              # console is free: the plot shows the change
+# vmon.task.stop()                    # or close the plot window, or stop_all_tasks()
+# save_sweep(vmon.data(), 'voltagemonitor')
+
+# any mix of signals, e.g. Red Pitaya voltages plus the laser:
+# sources = rp_voltage_sources(p, ('in1', 'in2'))
+# sources['laser power (mW)'] = lambda: laser.power
+# mon = LivePlot(labels=tuple(sources), xlabel='Time (s)', window_s=120)
+# mon.run_in_background(sources, interval_s=0.5)
