@@ -24,6 +24,7 @@ from rp_nkt_functions import (
     setup_scope,
     sweep_output_voltage,
     sweep_wavelength,
+    track_wavelength,
 )
 
 # ---------------------------------------------------------------------------
@@ -93,3 +94,9 @@ plot_sweep(vsweep, 'voltage_V', 'Output voltage (V)')
 # save_sweep(sweep, 'filterscan')
 # plot_sweep(sweep, 'wavelength_nm', 'Wavelength (nm)', labels=('Refl', 'Trans'),
 #            title='Exail bragg filter scan')
+
+# ---------------------------------------------------------------------------
+# Wavelength tracking: set a wavelength and record how the laser settles
+# ---------------------------------------------------------------------------
+# track = track_wavelength(laser, lambda_set=1550.00, t_meas=60, dt=0.5, live_plot=True)
+# save_sweep(track, 'wavelengthtrack')

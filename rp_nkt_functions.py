@@ -304,6 +304,64 @@ def sweep_output_voltage(scope, asg, v_start, v_stop, n_points=101, output='out2
     return result
 
 
+def track_wavelength(laser, lambda_set, t_meas, dt, live_plot=True):
+    """Set the laser wavelength and record the actual wavelength over time.
+
+    Args:
+        laser: connected Basik.
+        lambda_set (float): wavelength setpoint (nm).
+        t_meas (float): how long to record (s).
+        dt (float): time between readings (s).
+        live_plot (bool): update a plot during the measurement; otherwise
+            plot once at the end. Live updates need a Qt plot backend in
+            Spyder (Preferences > IPython console > Graphics > Automatic).
+
+    Returns:
+        dict with time_s (since the setpoint was written), wavelength_nm,
+        offset_readout_pm and the setpoint.
+    """
+    center_nm = laser.wavelength_center
+    times, wavelengths = [], []
+    plot = LivePlot(labels=('laser',), xlabel='Time (s)', ylabel='Wavelength (nm)',
+                    title=f'Wavelength tracking, setpoint {lambda_set:.4f} nm',
+                    hlines={'setpoint': lambda_set}, live=live_plot, plain_y=True)
+
+    print(f"Setting wavelength to {lambda_set:.4f} nm, recording for {t_meas} s every {dt} s")
+    laser.wavelength_setpoint = lambda_set
+    t0 = time.monotonic()
+    t_next = t0
+    try:
+        while True:
+            t = time.monotonic() - t0
+            if t > t_meas:
+                break
+            wavelength = center_nm + laser.wavelength_offset_readout / 1e3
+            times.append(t)
+            wavelengths.append(wavelength)
+            plot.add(t, wavelength)
+
+            # wait until the next reading, on a fixed schedule so it doesn't drift
+            t_next += dt
+            plot.pause(t_next - time.monotonic())
+    except KeyboardInterrupt:
+        print("Tracking interrupted, keeping the points taken so far.")
+
+    plot.finish()
+
+    wavelengths = np.array(wavelengths)
+    if len(wavelengths):
+        print(f"Final wavelength {wavelengths[-1]:.4f} nm "
+              f"({(wavelengths[-1] - lambda_set) * 1e3:+.1f} pm from setpoint)")
+    return dict(
+        center_nm=center_nm,
+        setpoint_nm=lambda_set,
+        time_s=np.array(times),
+        wavelength_nm=wavelengths,
+        offset_readout_pm=(wavelengths - center_nm) * 1e3,
+        dt_s=dt,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Saving and plotting
 # ---------------------------------------------------------------------------
@@ -328,3 +386,86 @@ def plot_sweep(result, x_key, xlabel, labels=('in1', 'in2'), title=None):
         ax.set_title(title)
     plt.show()
     return fig, ax
+
+
+class LivePlot:
+    """A plot that updates while a measurement runs.
+
+    Example:
+        plot = LivePlot(labels=('in1', 'in2'), xlabel='Time (s)', ylabel='Signal (V)')
+        for ...:
+            plot.add(t, v1, v2)      # one y value per label
+            plot.pause(0.1)          # wait, keeping the window responsive
+        plot.finish()
+
+    With live=False nothing is drawn until finish(), and pause() is a plain
+    sleep, so a measurement can take the same code path either way.
+    Live updates need a Qt plot backend in Spyder
+    (Preferences > IPython console > Graphics > Backend: Automatic).
+    """
+
+    def __init__(self, labels=('data',), xlabel='', ylabel='', title=None,
+                 hlines=None, live=True, fmt='.-', min_redraw_s=0.1, plain_y=False):
+        """
+        Args:
+            labels: one label per data series.
+            xlabel, ylabel, title: axis labels and title.
+            hlines: optional {label: y} of dashed reference lines (e.g. a setpoint).
+            live: redraw during the measurement (True) or only at finish() (False).
+            fmt: matplotlib line format for the data.
+            min_redraw_s: redraw at most this often (s), so fast loops aren't slowed down.
+            plain_y: show full y values instead of an offset (useful for wavelengths).
+        """
+        self.live = live
+        self.min_redraw_s = min_redraw_s
+        self._last_redraw = 0.0
+        self.x = []
+        self.y = {label: [] for label in labels}
+
+        self.fig, self.ax = plt.subplots()
+        for i, (label, value) in enumerate((hlines or {}).items()):
+            self.ax.axhline(value, color=f'C{len(labels) + i}', ls='--', lw=1, label=label)
+        self.lines = {label: self.ax.plot([], [], fmt, label=label)[0] for label in labels}
+        self.ax.set_xlabel(xlabel)
+        self.ax.set_ylabel(ylabel)
+        if plain_y:
+            self.ax.ticklabel_format(axis='y', style='plain', useOffset=False)
+        if title:
+            self.ax.set_title(title)
+        self.ax.legend()
+        if live:
+            plt.show(block=False)
+
+    def add(self, x, *ys):
+        """Add one point: an x value and one y value per series."""
+        if len(ys) != len(self.y):
+            raise ValueError(f"expected {len(self.y)} y values, got {len(ys)}")
+        self.x.append(x)
+        for values, y in zip(self.y.values(), ys):
+            values.append(y)
+        if self.live and time.monotonic() - self._last_redraw >= self.min_redraw_s:
+            self.redraw()
+
+    def redraw(self):
+        """Redraw the plot with all points so far."""
+        for label, line in self.lines.items():
+            line.set_data(self.x, self.y[label])
+        self.ax.relim()
+        self.ax.autoscale_view()
+        self.fig.canvas.draw_idle()
+        if self.live:
+            self.fig.canvas.flush_events()
+        self._last_redraw = time.monotonic()
+
+    def pause(self, seconds):
+        """Wait, keeping the plot window responsive while live."""
+        if self.live:
+            plt.pause(max(seconds, 0.001))
+        else:
+            time.sleep(max(seconds, 0.0))
+
+    def finish(self):
+        """Draw all the data and show the final plot. Returns (fig, ax)."""
+        self.redraw()
+        plt.show()
+        return self.fig, self.ax
